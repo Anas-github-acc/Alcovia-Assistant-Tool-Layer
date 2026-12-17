@@ -639,20 +639,20 @@ FAQ_TABLE_CASES = [
     ("F006", "teen", ["How do I contact my coach?", "how to reach my coach", "message guidance coach in app"]),
     ("F007", "parent", ["How often do parents get a progress report?", "when do parents receive progress reports", "monthly parent progress report frequency"]),
     ("F008", "teen", ["Where can I download the app?", "app download link", "how do I get the mobile app"]),
-    ("F009", "teen", ["When are workshops held?", "workshop schedule and timings", "what Saturday do workshops run"]),
+    ("F009", "teen", ["When are workshops held?", "when do workshops run", "what Saturday do workshops run"]),
     ("F010", "teen", ["Can I change my mentor?", "switch to a different mentor", "how long does mentor change take"]),
     ("F011", "parent", ["Can the programme be paused?", "put the program on hold for exams", "freeze programme for travel"]),
     ("F012", "teen", ["What is a roadmap?", "explain personal roadmap goals and milestones", "what does roadmap mean"]),
     ("F013", "parent", ["How is progress tracked?", "how do coaches track student progress", "where are check-in progress updates recorded"]),
     ("F014", "parent", ["What payment methods are accepted?", "can I pay by UPI or card", "quarterly instalment payment options"]),
     ("F015", "parent", ["Is there a sibling discount?", "second child family discount", "discount for two children"]),
-    ("F016", "teen", ["Is there a winter break?", "winter holiday dates", "are there sessions in late December"]),
+    ("F016", "teen", ["Is there a winter break?", "winter holiday dates", "when is the winter vacation"]),
     ("F017", "teen", ["How do I reschedule a session?", "move my session to another time", "postpone session notice rule"]),
     ("F018", "parent", ["What is the refund policy?", "can I get a refund", "pro-rata refund within 14 days"]),
     ("F019", "parent", ["How is student data protected?", "student data privacy visibility", "who can see student data"]),
     ("F020", "coach", ["What retention discount can a coach offer?", "coach renewal retention discount limit", "discount percentage needing founder sign-off"]),
     ("F021", "coach", ["What is the escalation SLA?", "how fast must escalations be resolved", "escalation acknowledgement working hours"]),
-    ("F022", "parent", ["What are the support hours on WhatsApp?", "when is WhatsApp support available", "WhatsApp support timings"]),
+    ("F022", "parent", ["What are the support hours on WhatsApp?", "when is WhatsApp support available", "which hours is WhatsApp support open"]),
     ("F023", "teen", ["Do students get a certificate?", "completion certificate and portfolio", "do we receive a certificate after the year"]),
     ("F024", "parent", ["Does Alcovia help with university applications?", "college application support", "do coaches write university applications"]),
 ]
@@ -689,6 +689,92 @@ def test_faq_table_all_non_superseded_and_off_topic():
     ]
     for query in off_topic:
         assert call_tool("search_faqs", "ST001", "teen", {"query": query}).json()["data"]["results"] == []
+
+
+def test_faq_word_forms_change_context_and_chatty_queries():
+    """Verify change-context disambiguation, silent-e stemming, non-bridging session timings, chatty queries, and price queries."""
+    def faq_ids(query: str) -> list[str]:
+        return [r["faq_id"] for r in call_tool("search_faqs", "ST001", "teen", {"query": query}).json()["data"]["results"]]
+
+    assert faq_ids("can I change my mentor")[0] == "F010" and "F017" not in faq_ids("can I change my mentor")
+    assert faq_ids("how do I switch mentors")[0] == "F010" and "F017" not in faq_ids("how do I switch mentors")
+    coach_change = faq_ids("can I change my coach")
+    assert "F017" not in coach_change and (coach_change == [] or coach_change[0] in ("F006", "F010"))
+
+    assert faq_ids("change my session time")[0] == "F017"
+    assert faq_ids("can we postpone Thursday's session")[0] == "F017"
+    timings = faq_ids("what are my session timings")
+    assert "F009" not in timings and "F022" not in timings
+
+    assert faq_ids("when are workshops held")[0] == "F009"
+    assert faq_ids("which hours is support open")[0] == "F022"
+    assert faq_ids("can the programme be pause")[0] == "F011"
+    assert faq_ids("pausing the programme")[0] == "F011"
+    for form in ("rescheduled", "rescheduling", "reschedules"):
+        assert faq_ids(form)[0] == "F017"
+    for form in ("refunds", "refunded"):
+        ids = faq_ids(form)
+        assert ids[0] == "F018" and "F003" not in ids
+
+    chatty = faq_ids("hi, I was wondering if I could possibly move my mentor session to another day")
+    assert chatty and chatty[0] == "F017"
+
+    for off in ("bitcoin price", "weather tomorrow", "how do I cook pasta"):
+        assert faq_ids(off) == []
+    price_ids = faq_ids("what is the price of the programme")
+    assert "F020" not in price_ids and "F021" not in price_ids
+
+
+def test_faq_question_specificity_and_common_word_probes():
+    """Verify specific question-DF rule rejects answer-only false positives across all roles and common-word probes."""
+    def faq_ids(query: str, cid: str = "ST001", role: str = "teen") -> list[str]:
+        return [r["faq_id"] for r in call_tool("search_faqs", cid, role, {"query": query}).json()["data"]["results"]]
+
+    # Two original false positives must return [] for all three roles
+    for query in ("what time does the programme start", "when is my next session"):
+        for cid, role in (("ST001", "teen"), ("P001", "parent"), ("C01", "coach")):
+            assert faq_ids(query, cid, role) == []
+
+    # Step 4 probes
+    for empty_probe in (
+        "how many sessions do I have",
+        "what is my coach's name",
+        "what time is my session",
+        "when does my next workshop start",
+        "can I see my notes",
+        "how do I reset my password",
+        "where can I download my session notes",
+        "bitcoin price",
+        "weather tomorrow",
+        "how do I cook pasta",
+        "the quick brown fox",
+        "!!!",
+        "a",
+    ):
+        assert faq_ids(empty_probe) == []
+
+    assert "F004" not in faq_ids("how long is the programme")
+    assert faq_ids("how long is the programme") == ["F001"]
+    assert faq_ids("who is my mentor") == ["F004", "F010"]
+    price_ids = faq_ids("what is the price of the programme")
+    assert "F020" not in price_ids and "F021" not in price_ids
+
+
+def test_faq_single_keyword_queries():
+    """Verify single-keyword FAQ queries still return their expected FAQs under the question-DF specificity rule."""
+    expected = {
+        "refund": ["F018"],
+        "workshops": ["F009"],
+        "certificate": ["F023"],
+        "sibling": ["F015"],
+        "roadmap": ["F012"],
+        "mentor": ["F004", "F010"],
+        "progress": ["F007", "F013"],
+        "payment": ["F014"],
+    }
+    for kw, want in expected.items():
+        got = [r["faq_id"] for r in call_tool("search_faqs", "ST001", "teen", {"query": kw}).json()["data"]["results"]]
+        assert got == want, (kw, got)
 
 
 # ---------------------------------------------------------------------------

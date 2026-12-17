@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import re
 from datetime import timedelta
 from typing import Any
 
@@ -14,6 +13,7 @@ from app.auth import (
 from app.store import (
     FAQ_MIN_COVERAGE,
     FAQ_RELATIVE_SCORE_FLOOR,
+    FAQ_SPECIFIC_MAX_DF,
     MAX_FAQ_RESULTS,
     MAX_FEEDBACK_LEN,
     MAX_REASON_LEN,
@@ -21,175 +21,13 @@ from app.store import (
     MAX_SUMMARY_LEN,
     MIN_RESCHEDULE_NOTICE,
     DataStore,
+    filter_and_dedupe_faqs,
     is_in_winter_break,
+    normalize_question_key,
     parse_iso_date_strict,
     parse_iso_datetime_ist,
+    tokenize_faq,
 )
-
-STOPWORDS = frozenset(
-    {
-        "a",
-        "about",
-        "an",
-        "and",
-        "another",
-        "any",
-        "are",
-        "as",
-        "at",
-        "be",
-        "by",
-        "can",
-        "could",
-        "did",
-        "different",
-        "do",
-        "does",
-        "explain",
-        "for",
-        "from",
-        "get",
-        "has",
-        "have",
-        "how",
-        "i",
-        "if",
-        "in",
-        "is",
-        "it",
-        "many",
-        "me",
-        "mean",
-        "meaning",
-        "much",
-        "my",
-        "of",
-        "on",
-        "or",
-        "our",
-        "should",
-        "some",
-        "tell",
-        "that",
-        "the",
-        "their",
-        "there",
-        "they",
-        "this",
-        "to",
-        "we",
-        "what",
-        "when",
-        "where",
-        "which",
-        "who",
-        "why",
-        "will",
-        "with",
-        "would",
-        "you",
-        "your",
-    }
-)
-
-SYNONYM_MAP: dict[str, str] = {
-    "move": "reschedule",
-    "shift": "reschedule",
-    "postpone": "reschedule",
-    "rebook": "reschedule",
-    "reschedule": "reschedule",
-    "rescheduling": "reschedule",
-    "rescheduled": "reschedule",
-    "cost": "payment",
-    "fee": "payment",
-    "fees": "payment",
-    "pay": "payment",
-    "paying": "payment",
-    "paid": "payment",
-    "payment": "payment",
-    "payments": "payment",
-    "instalment": "payment",
-    "instalments": "payment",
-    "installment": "payment",
-    "installments": "payment",
-    "holiday": "break",
-    "holidays": "break",
-    "vacation": "break",
-    "vacations": "break",
-    "break": "break",
-    "cancel": "miss",
-    "miss": "miss",
-    "missed": "miss",
-    "missing": "miss",
-    "skip": "miss",
-    "absent": "miss",
-    "college": "university",
-    "colleges": "university",
-    "university": "university",
-    "universities": "university",
-    "freeze": "pause",
-    "hold": "pause",
-    "pause": "pause",
-    "paused": "pause",
-    "length": "long",
-    "duration": "long",
-    "minutes": "long",
-    "minute": "long",
-    "reach": "contact",
-    "message": "contact",
-    "contact": "contact",
-    "programme": "program",
-    "program": "program",
-    "mobile": "app",
-    "children": "child",
-    "child": "child",
-    "switch": "change",
-    "timing": "hours",
-    "timings": "hours",
-    "schedule": "held",
-    "update": "update",
-    "updates": "update",
-    "updated": "update",
-    "recorded": "tracked",
-    "track": "tracked",
-    "tracked": "tracked",
-    "tracking": "tracked",
-}
-
-
-def _light_stem(token: str) -> str:
-    if len(token) > 4 and token.endswith("ing"):
-        return token[:-3]
-    if len(token) > 4 and token.endswith("ed"):
-        return token[:-2]
-    if len(token) > 4 and token.endswith(("ches", "shes", "sses", "xes", "zes")):
-        return token[:-2]
-    if len(token) > 3 and token.endswith("s") and not token.endswith("ss"):
-        return token[:-1]
-    return token
-
-
-def _tokenize_faq(text: str) -> list[str]:
-    raw_tokens = re.findall(r"[a-z0-9]+", text.lower())
-    has_mentor = "mentor" in raw_tokens or "mentors" in raw_tokens
-    result: list[str] = []
-    for tok in raw_tokens:
-        if tok in STOPWORDS or len(tok) < 2:
-            continue
-        if tok == "change":
-            result.append("change" if has_mentor else "reschedule")
-            continue
-        mapped = SYNONYM_MAP.get(tok)
-        if mapped is not None:
-            result.append(mapped)
-        else:
-            stemmed = _light_stem(tok)
-            result.append(SYNONYM_MAP.get(stemmed, stemmed))
-    return result
-
-
-def _normalize_question_key(question: str) -> str:
-    return " ".join(question.lower().strip().rstrip("?").split())
 
 
 def _format_student(st: dict[str, Any]) -> dict[str, Any]:
@@ -367,43 +205,33 @@ def handle_search_faqs(
     store: DataStore, caller_id: str, role: str, args: dict[str, Any]
 ) -> dict[str, Any]:
     query = _require_nonempty_str(args, "query")
-    query_tokens = _tokenize_faq(query)
+    query_tokens = tokenize_faq(query)
     if not query_tokens:
         return {"results": []}
 
-    # Filter by audience first: internal entries only visible to coach
-    allowed_faqs = [
-        f
-        for f in store.faqs
-        if f.get("audience") == "all"
-        or (role == "coach" and f.get("audience") == "internal")
-    ]
-
-    # Deduplicate superseded questions by keeping newest updated_at
-    latest_by_question: dict[str, dict[str, Any]] = {}
-    for f in allowed_faqs:
-        q_key = _normalize_question_key(f["question"])
-        existing = latest_by_question.get(q_key)
-        if existing is None or f["updated_at"] > existing["updated_at"]:
-            latest_by_question[q_key] = f
+    # Audience filter and supersession dedupe first, using startup question DF for specificity
+    deduped_faqs = filter_and_dedupe_faqs(store.faqs, role)
+    question_df = store.faq_question_df.get("coach" if role == "coach" else "public", {})
 
     query_token_set = set(query_tokens)
     cleaned_query = " ".join(query.lower().strip().rstrip("?").split())
 
     scored: list[tuple[float, str, str, dict[str, Any]]] = []
-    for f in latest_by_question.values():
-        q_norm = _normalize_question_key(f["question"])
+    for f in deduped_faqs:
+        q_norm = normalize_question_key(f["question"])
         a_norm = " ".join(f["answer"].lower().split())
-        q_toks = set(_tokenize_faq(f["question"]))
-        a_toks = set(_tokenize_faq(f["answer"]))
-        c_toks = set(_tokenize_faq(f.get("category", "")))
+        q_toks = set(tokenize_faq(f["question"]))
+        a_toks = set(tokenize_faq(f["answer"]))
+        c_toks = set(tokenize_faq(f.get("category", "")))
 
         q_hits = query_token_set & q_toks
+        # Require at least one specific (DF <= FAQ_SPECIFIC_MAX_DF) query token in the FAQ's question
+        if not any(question_df.get(tok, 0) <= FAQ_SPECIFIC_MAX_DF for tok in q_hits):
+            continue
+
         a_hits = query_token_set & a_toks
         c_hits = query_token_set & c_toks
         all_hits = q_hits | a_hits | c_hits
-        if not all_hits:
-            continue
 
         score = 3.0 * len(q_hits) + 1.0 * len(a_hits) + 0.5 * len(c_hits)
         if cleaned_query and cleaned_query in q_norm:
@@ -412,7 +240,7 @@ def handle_search_faqs(
             score += 2.0
 
         coverage = len(all_hits) / len(query_token_set)
-        if len(query_token_set) >= 2 and coverage < FAQ_MIN_COVERAGE:
+        if len(query_token_set) >= 2 and coverage < FAQ_MIN_COVERAGE and len(q_hits) < 2:
             continue
         if score < 1.0:
             continue

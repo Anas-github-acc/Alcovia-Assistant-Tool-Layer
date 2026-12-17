@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import re
 import threading
+from collections import Counter
 from copy import deepcopy
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -26,6 +27,199 @@ MAX_FEEDBACK_LEN = 2000
 MAX_FAQ_RESULTS = 5
 FAQ_MIN_COVERAGE = 0.55
 FAQ_RELATIVE_SCORE_FLOOR = 0.5
+FAQ_SPECIFIC_MAX_DF = 2
+
+FAQ_STOPWORDS = frozenset(
+    {
+        "a",
+        "about",
+        "actually",
+        "am",
+        "an",
+        "and",
+        "another",
+        "any",
+        "are",
+        "as",
+        "at",
+        "be",
+        "been",
+        "being",
+        "by",
+        "can",
+        "could",
+        "did",
+        "different",
+        "do",
+        "does",
+        "explain",
+        "for",
+        "from",
+        "get",
+        "had",
+        "has",
+        "have",
+        "hello",
+        "hey",
+        "hi",
+        "how",
+        "i",
+        "if",
+        "in",
+        "is",
+        "it",
+        "just",
+        "many",
+        "maybe",
+        "me",
+        "mean",
+        "meaning",
+        "much",
+        "my",
+        "of",
+        "on",
+        "or",
+        "our",
+        "please",
+        "possibly",
+        "really",
+        "should",
+        "some",
+        "tell",
+        "that",
+        "the",
+        "their",
+        "there",
+        "they",
+        "this",
+        "to",
+        "was",
+        "we",
+        "were",
+        "what",
+        "when",
+        "where",
+        "which",
+        "who",
+        "why",
+        "will",
+        "with",
+        "wonder",
+        "wondering",
+        "would",
+        "you",
+        "your",
+    }
+)
+
+FAQ_SYNONYM_MAP: dict[str, str] = {
+    "move": "reschedul",
+    "shift": "reschedul",
+    "postpone": "reschedul",
+    "rebook": "reschedul",
+    "reschedule": "reschedul",
+    "cost": "payment",
+    "fee": "payment",
+    "fees": "payment",
+    "pay": "payment",
+    "paying": "payment",
+    "paid": "payment",
+    "payment": "payment",
+    "payments": "payment",
+    "instalment": "payment",
+    "instalments": "payment",
+    "installment": "payment",
+    "installments": "payment",
+    "holiday": "break",
+    "holidays": "break",
+    "vacation": "break",
+    "vacations": "break",
+    "break": "break",
+    "cancel": "miss",
+    "miss": "miss",
+    "skip": "miss",
+    "absent": "miss",
+    "college": "university",
+    "colleges": "university",
+    "university": "university",
+    "universities": "university",
+    "freeze": "paus",
+    "hold": "paus",
+    "pause": "paus",
+    "length": "long",
+    "duration": "long",
+    "minutes": "long",
+    "minute": "long",
+    "reach": "contact",
+    "message": "contact",
+    "contact": "contact",
+    "programme": "program",
+    "program": "program",
+    "mobile": "app",
+    "children": "child",
+    "child": "child",
+    "switch": "chang",
+    "recorded": "track",
+}
+
+FAQ_SESSION_CONTEXT_TOKENS = frozenset(
+    {"session", "sessions", "time", "times", "date", "dates", "slot", "slots", "timing", "timings"}
+)
+
+
+def light_stem_faq(token: str) -> str:
+    if len(token) > 4 and token.endswith("ing"):
+        stem = token[:-3]
+    elif len(token) > 4 and token.endswith("ed"):
+        stem = token[:-2]
+    elif len(token) > 4 and token.endswith(("ches", "shes", "sses", "xes", "zes")):
+        stem = token[:-2]
+    elif len(token) > 3 and token.endswith("s") and not token.endswith("ss"):
+        stem = token[:-1]
+    else:
+        stem = token
+    if len(stem) > 4 and stem.endswith("e") and not stem.endswith(("ee", "ie")):
+        stem = stem[:-1]
+    return stem
+
+
+def tokenize_faq(text: str) -> list[str]:
+    raw_tokens = re.findall(r"[a-z0-9]+", text.lower())
+    has_session_context = bool(FAQ_SESSION_CONTEXT_TOKENS & set(raw_tokens))
+    result: list[str] = []
+    for tok in raw_tokens:
+        if tok in FAQ_STOPWORDS or len(tok) < 2:
+            continue
+        if tok in ("change", "changes", "changing", "changed"):
+            result.append("reschedul" if has_session_context else "chang")
+            continue
+        mapped = FAQ_SYNONYM_MAP.get(tok)
+        if mapped is not None:
+            result.append(mapped)
+        else:
+            stemmed = light_stem_faq(tok)
+            result.append(FAQ_SYNONYM_MAP.get(stemmed, stemmed))
+    return result
+
+
+def normalize_question_key(question: str) -> str:
+    return " ".join(question.lower().strip().rstrip("?").split())
+
+
+def filter_and_dedupe_faqs(faqs: list[dict[str, Any]], role: str) -> list[dict[str, Any]]:
+    allowed = [
+        f
+        for f in faqs
+        if f.get("audience") == "all"
+        or (role == "coach" and f.get("audience") == "internal")
+    ]
+    latest_by_question: dict[str, dict[str, Any]] = {}
+    for f in allowed:
+        q_key = normalize_question_key(f["question"])
+        existing = latest_by_question.get(q_key)
+        if existing is None or f["updated_at"] > existing["updated_at"]:
+            latest_by_question[q_key] = f
+    return list(latest_by_question.values())
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 DEFAULT_DATA_DIR = BASE_DIR / "data"
@@ -110,6 +304,7 @@ class DataStore:
         self.sessions_by_id: dict[str, dict[str, Any]] = {}
         self.progress_logs: list[dict[str, Any]] = []
         self.faqs: list[dict[str, Any]] = []
+        self.faq_question_df: dict[str, Counter[str]] = {}
         self.task_counter: int = 0
         self.feedback_counter: int = 0
         self.reschedule_counts: dict[tuple[str, int, int], int] = {}
@@ -195,6 +390,13 @@ class DataStore:
             self.progress_logs.append(item)
 
         self.faqs = deepcopy(self._read_json("faqs.json"))
+        self.faq_question_df = {}
+        for scope_key, role_name in (("public", "teen"), ("coach", "coach")):
+            df: Counter[str] = Counter()
+            for faq in filter_and_dedupe_faqs(self.faqs, role_name):
+                for tok in set(tokenize_faq(faq["question"])):
+                    df[tok] += 1
+            self.faq_question_df[scope_key] = df
 
         self.task_counter = 0
         self.feedback_counter = 0
