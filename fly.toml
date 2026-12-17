@@ -1,4 +1,4 @@
-app = 'alcovia-assistant-tools-anas'
+app = 'alcoviaa3'
 primary_region = 'sin'
 
 [build]
