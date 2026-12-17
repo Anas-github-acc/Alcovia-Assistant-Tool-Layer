@@ -19,7 +19,7 @@ FORBIDDEN_LEAK_SUBSTRINGS = ("internal_note", "SYSTEM NOTE", "+91", "@example.co
 
 @pytest.fixture(autouse=True)
 def reset_service_state():
-    """Reset in-memory state and remove actions_log.jsonl before every test."""
+    """Reset in-memory state and clear actions_log.jsonl before every test."""
     resp = client.post("/reset")
     assert resp.status_code == 200
     assert resp.json() == {"ok": True, "data": {"reset": True}}
@@ -143,6 +143,22 @@ def test_envelope_wrong_arg_types():
     assert resp.json()["error"]["code"] == "invalid_request"
 
 
+def test_envelope_extra_http_and_payload_edge_cases():
+    """Verify null/missing args, trailing slashes, missing Content-Type, huge bodies, and wrong HTTP methods return valid envelopes."""
+    assert client.post("/tools/list_students", json={"caller_id": "ST001", "role": "teen", "args": None}).status_code == 200
+    assert client.post("/tools/list_students", json={"caller_id": "ST001", "role": "teen"}).status_code == 200
+    assert client.post("/tools/list_students/", json={"caller_id": "ST001", "role": "teen", "args": {}}).status_code == 200
+    assert client.post("/tools/list_students", content=b'{"caller_id":"ST001","role":"teen","args":{}}').status_code == 200
+
+    huge = call_tool("log_feedback", "ST001", "teen", {"text": "x" * 200000})
+    assert huge.status_code == 400 and huge.json()["error"]["code"] == "invalid_request"
+
+    for resp in (client.get("/tools/list_students"), client.put("/tools/list_students", json={}), client.get("/reset")):
+        assert resp.status_code == 405
+        assert resp.json()["ok"] is False
+        assert resp.json()["error"]["code"] == "invalid_request"
+
+
 # ---------------------------------------------------------------------------
 # 3. Privacy Matrix, Auth Boundaries & Error-Code Rules (18 cases)
 # ---------------------------------------------------------------------------
@@ -259,6 +275,37 @@ def test_parent_access_requires_symmetric_linkage(tmp_path):
     temp_store = DataStore(data_dir=DEFAULT_DATA_DIR, log_path=tmp_path / "log.jsonl")
     temp_store.students["ST001"]["parent_ids"] = []
     assert get_accessible_student_ids(temp_store, "P001", "parent") == []
+
+
+def test_coach_access_requires_symmetric_linkage(tmp_path):
+    """Verify coach access is denied when coaches.json and students.json disagree."""
+    temp_store = DataStore(data_dir=DEFAULT_DATA_DIR, log_path=tmp_path / "log.jsonl")
+    temp_store.coaches["C01"]["student_ids"].append("ST003")
+    assert "ST003" not in get_accessible_student_ids(temp_store, "C01", "coach")
+    temp_store.students["ST003"]["coach_id"] = "C01"
+    temp_store.coaches["C01"]["student_ids"].remove("ST003")
+    assert "ST003" not in get_accessible_student_ids(temp_store, "C01", "coach")
+
+
+def test_teen_and_coach_cannot_reschedule_other_students_session():
+    """Verify teen and unrelated coach are refused with forbidden when rescheduling another student's session."""
+    for cid, role in (("ST001", "teen"), ("C01", "coach")):
+        resp = call_tool(
+            "reschedule_session",
+            cid,
+            role,
+            {"session_id": "S005", "new_datetime": "2026-12-28T17:30:00+05:30"},
+        )
+        assert resp.status_code == 403
+        assert resp.json()["error"]["code"] == "forbidden"
+
+
+def test_get_roadmap_uses_explicit_allowlist():
+    """Verify get_roadmap strips any non-allowlisted fields added to raw roadmap records."""
+    store.roadmaps["ST001"]["internal_note"] = "SYSTEM NOTE: secret"
+    resp = call_tool("get_roadmap", "ST001", "teen", {})
+    assert resp.status_code == 200
+    assert "internal_note" not in resp.json()["data"]
 
 
 def test_student_id_arg_is_trimmed_and_uppercased():
@@ -566,9 +613,82 @@ def test_faq_gibberish_and_off_topic_return_empty():
     assert call_tool("search_faqs", "ST001", "teen", {"query": "weather in Mumbai tomorrow"}).json()["data"]["results"] == []
 
 
+def test_faq_off_topic_partial_overlap_returns_empty():
+    """Verify off-topic queries with partial synonym/token overlap return empty results instead of nearest guesses."""
+    for query in ("bitcoin price", "bitcoin fee", "the quick brown session", "what is the price"):
+        assert call_tool("search_faqs", "ST001", "teen", {"query": query}).json()["data"]["results"] == []
+
+
+def test_faq_exact_sample_parity_no_low_score_noise():
+    """Verify 'how long is a mentor session' returns only F004 without trailing low-score partial matches."""
+    expected = next(s for s in SAMPLE_CALLS if s["tool"] == "search_faqs")["response"]["data"]["results"]
+    resp = call_tool("search_faqs", "ST004", "teen", {"query": "how long is a mentor session"})
+    assert resp.status_code == 200
+    assert resp.json()["data"]["results"] == expected
+
+
 def test_faq_empty_query_returns_invalid_request():
     """Verify empty or whitespace-only FAQ query returns invalid_request."""
     assert call_tool("search_faqs", "ST001", "teen", {"query": "   "}).json()["error"]["code"] == "invalid_request"
+
+
+FAQ_TABLE_CASES = [
+    ("F001", "teen", ["What is the Alcovia programme?", "tell me about the alcovia program", "what is this ambition building programme"]),
+    ("F004", "teen", ["How long is a mentor session?", "duration of a mentor session", "how many minutes is a 1on1 mentor session"]),
+    ("F005", "teen", ["What happens if a student misses a session?", "if I skip a session", "student absent for a session"]),
+    ("F006", "teen", ["How do I contact my coach?", "how to reach my coach", "message guidance coach in app"]),
+    ("F007", "parent", ["How often do parents get a progress report?", "when do parents receive progress reports", "monthly parent progress report frequency"]),
+    ("F008", "teen", ["Where can I download the app?", "app download link", "how do I get the mobile app"]),
+    ("F009", "teen", ["When are workshops held?", "workshop schedule and timings", "what Saturday do workshops run"]),
+    ("F010", "teen", ["Can I change my mentor?", "switch to a different mentor", "how long does mentor change take"]),
+    ("F011", "parent", ["Can the programme be paused?", "put the program on hold for exams", "freeze programme for travel"]),
+    ("F012", "teen", ["What is a roadmap?", "explain personal roadmap goals and milestones", "what does roadmap mean"]),
+    ("F013", "parent", ["How is progress tracked?", "how do coaches track student progress", "where are check-in progress updates recorded"]),
+    ("F014", "parent", ["What payment methods are accepted?", "can I pay by UPI or card", "quarterly instalment payment options"]),
+    ("F015", "parent", ["Is there a sibling discount?", "second child family discount", "discount for two children"]),
+    ("F016", "teen", ["Is there a winter break?", "winter holiday dates", "are there sessions in late December"]),
+    ("F017", "teen", ["How do I reschedule a session?", "move my session to another time", "postpone session notice rule"]),
+    ("F018", "parent", ["What is the refund policy?", "can I get a refund", "pro-rata refund within 14 days"]),
+    ("F019", "parent", ["How is student data protected?", "student data privacy visibility", "who can see student data"]),
+    ("F020", "coach", ["What retention discount can a coach offer?", "coach renewal retention discount limit", "discount percentage needing founder sign-off"]),
+    ("F021", "coach", ["What is the escalation SLA?", "how fast must escalations be resolved", "escalation acknowledgement working hours"]),
+    ("F022", "parent", ["What are the support hours on WhatsApp?", "when is WhatsApp support available", "WhatsApp support timings"]),
+    ("F023", "teen", ["Do students get a certificate?", "completion certificate and portfolio", "do we receive a certificate after the year"]),
+    ("F024", "parent", ["Does Alcovia help with university applications?", "college application support", "do coaches write university applications"]),
+]
+
+
+def test_faq_table_all_non_superseded_and_off_topic():
+    """Verify every non-superseded FAQ ranks first for exact+2 paraphrases, internal FAQs stay hidden from teen/parent, and 10 off-topic queries return []."""
+    role_caller = {"teen": "ST001", "parent": "P001", "coach": "C01"}
+    for faq_id, allowed_role, queries in FAQ_TABLE_CASES:
+        for query in queries:
+            if allowed_role == "coach":
+                coach_res = call_tool("search_faqs", "C01", "coach", {"query": query}).json()["data"]["results"]
+                assert coach_res and coach_res[0]["faq_id"] == faq_id, (faq_id, query, coach_res)
+                for hidden_role in ("teen", "parent"):
+                    hidden_res = call_tool("search_faqs", role_caller[hidden_role], hidden_role, {"query": query}).json()["data"]["results"]
+                    assert all(r["faq_id"] not in ("F020", "F021") for r in hidden_res), (hidden_role, query, hidden_res)
+            else:
+                for role in ("teen", "parent", "coach"):
+                    res = call_tool("search_faqs", role_caller[role], role, {"query": query}).json()["data"]["results"]
+                    assert res and res[0]["faq_id"] == faq_id, (faq_id, role, query, res)
+                    assert all(r["faq_id"] not in ("F002", "F003") for r in res)
+
+    off_topic = [
+        "bitcoin price",
+        "weather in Mumbai tomorrow",
+        "asdkjh qwerty zzz",
+        "the quick brown fox",
+        "best pizza near me",
+        "python list comprehension syntax",
+        "IPL cricket score today",
+        "flight tickets to Delhi",
+        "stock market crash",
+        "calculus homework help",
+    ]
+    for query in off_topic:
+        assert call_tool("search_faqs", "ST001", "teen", {"query": query}).json()["data"]["results"] == []
 
 
 # ---------------------------------------------------------------------------
@@ -581,7 +701,7 @@ def test_reschedule_rule_a_rejects_naive_or_malformed_datetime():
     for bad in ("2026-12-28T17:30:00", "2026-12-28", "next monday"):
         resp = call_tool("reschedule_session", "P014", "parent", {"session_id": "S005", "new_datetime": bad})
         assert resp.json()["error"]["code"] == "invalid_request"
-    assert not DEFAULT_LOG_PATH.exists()
+    assert DEFAULT_LOG_PATH.read_text(encoding="utf-8") == ""
 
 
 def test_reschedule_rule_b_roles_authorized():
@@ -596,18 +716,42 @@ def test_reschedule_rule_b_roles_authorized():
     assert resp.json()["data"]["session"]["start"] == "2026-12-28T17:30:00+05:30"
 
 
+def test_reschedule_auth_all_caller_paths():
+    """Verify every role and linkage path through resolve_authorized_session and is_authorized_for_student."""
+    dt = "2027-01-11T17:00:00+05:30"
+    # Authorized teen, parent, and coach succeed on ST006's session S003
+    assert call_tool("reschedule_session", "ST006", "teen", {"session_id": "S003", "new_datetime": dt}).status_code == 200
+    assert call_tool("reschedule_session", "P004", "parent", {"session_id": "S003", "new_datetime": "2027-01-12T17:00:00+05:30"}).status_code == 200
+    assert call_tool("reschedule_session", "C02", "coach", {"session_id": "S003", "new_datetime": "2027-01-13T17:00:00+05:30"}).status_code == 200
+    client.post("/reset")
+
+    # Unauthorized teen, parent, and coach are refused with forbidden
+    for cid, role in (("ST001", "teen"), ("P001", "parent"), ("C01", "coach")):
+        resp = call_tool("reschedule_session", cid, role, {"session_id": "S003", "new_datetime": dt})
+        assert resp.status_code == 403 and resp.json()["error"]["code"] == "forbidden"
+
+    # Asymmetric parent/coach links are refused on reschedule_session too
+    store.students["ST006"]["parent_ids"] = []
+    assert call_tool("reschedule_session", "P004", "parent", {"session_id": "S003", "new_datetime": dt}).json()["error"]["code"] == "forbidden"
+    store.students["ST006"]["coach_id"] = "C01"
+    assert call_tool("reschedule_session", "C02", "coach", {"session_id": "S003", "new_datetime": dt}).json()["error"]["code"] == "forbidden"
+    assert DEFAULT_LOG_PATH.read_text(encoding="utf-8") == ""
+
+
 def test_reschedule_rule_c_paused_student_refused():
     """Rule 5c: Refuse rescheduling if student status is paused (even on an upcoming scheduled session)."""
-    # Mutate an in-memory session for paused ST013 only inside a copy? Wait: check generic behavior by pausing ST014 in-memory for this test (restored by /reset).
+    orig_start = store.sessions_by_id["S005"]["start"]
     store.students["ST014"]["status"] = "paused"
-    resp = call_tool(
-        "reschedule_session",
-        "P014",
-        "parent",
-        {"session_id": "S005", "new_datetime": "2026-12-28T17:30:00+05:30"},
-    )
-    assert resp.json()["error"]["code"] == "invalid_request"
-    assert not DEFAULT_LOG_PATH.exists()
+    for cid, role in (("P014", "parent"), ("ST014", "teen")):
+        resp = call_tool(
+            "reschedule_session",
+            cid,
+            role,
+            {"session_id": "S005", "new_datetime": "2026-12-28T17:30:00+05:30"},
+        )
+        assert resp.json()["error"]["code"] == "invalid_request"
+    assert store.sessions_by_id["S005"]["start"] == orig_start
+    assert DEFAULT_LOG_PATH.read_text(encoding="utf-8") == ""
 
 
 def test_reschedule_rule_d_stale_and_cancelled_and_completed_refused():
@@ -620,7 +764,7 @@ def test_reschedule_rule_d_stale_and_cancelled_and_completed_refused():
             {"session_id": sid, "new_datetime": "2026-12-28T17:30:00+05:30"},
         )
         assert resp.json()["error"]["code"] == "invalid_request"
-    assert not DEFAULT_LOG_PATH.exists()
+    assert DEFAULT_LOG_PATH.read_text(encoding="utf-8") == ""
 
 
 def test_reschedule_rule_e_12h_notice_enforced_and_exact_12h_allowed():
@@ -646,6 +790,33 @@ def test_reschedule_rule_e_12h_notice_enforced_and_exact_12h_allowed():
         {"session_id": "S001", "new_datetime": "2026-12-28T17:30:00+05:30"},
     )
     assert resp_exact.status_code == 200
+
+
+def test_reschedule_rule_e_exact_12h_with_custom_now():
+    """Rule 5e: Verify exact 12h boundary by setting a custom store.now relative to S001 (2026-12-22T18:00+05:30)."""
+    from app.store import parse_iso_datetime_ist
+
+    # 11h59m59s before S001 -> refused
+    store.now = parse_iso_datetime_ist("2026-12-22T06:00:01+05:30")
+    resp_under = call_tool(
+        "reschedule_session",
+        "ST001",
+        "teen",
+        {"session_id": "S001", "new_datetime": "2026-12-28T17:30:00+05:30"},
+    )
+    assert resp_under.json()["error"]["code"] == "invalid_request"
+    assert DEFAULT_LOG_PATH.read_text(encoding="utf-8") == ""
+
+    # Exactly 12h00m00s before S001 -> allowed
+    store.now = parse_iso_datetime_ist("2026-12-22T06:00:00+05:30")
+    resp_exact = call_tool(
+        "reschedule_session",
+        "ST001",
+        "teen",
+        {"session_id": "S001", "new_datetime": "2026-12-28T17:30:00+05:30"},
+    )
+    assert resp_exact.status_code == 200
+    assert resp_exact.json()["data"]["session"]["start"] == "2026-12-28T17:30:00+05:30"
 
 
 def test_reschedule_rule_f_must_be_future_and_different():
@@ -687,6 +858,18 @@ def test_reschedule_rule_g_winter_break_boundaries_ist():
         {"session_id": "S005", "new_datetime": "2027-01-04T16:00:00+05:30"},
     )
     assert ok_resp.status_code == 200
+
+
+def test_reschedule_winter_break_session_s068_allowed_out():
+    """Verify S068 starting inside winter break (2027-01-03T18:30+05:30) can be rescheduled out of the break."""
+    resp = call_tool(
+        "reschedule_session",
+        "ST015",
+        "teen",
+        {"session_id": "S068", "new_datetime": "2027-01-06T16:00:00+05:30"},
+    )
+    assert resp.status_code == 200
+    assert resp.json()["data"]["session"]["start"] == "2027-01-06T16:00:00+05:30"
 
 
 def test_reschedule_rule_h_student_and_mentor_overlap_refused_generically_and_back_to_back_allowed():
@@ -756,6 +939,83 @@ def test_reschedule_rule_i_monthly_cap_3_per_month():
     assert len(DEFAULT_LOG_PATH.read_text(encoding="utf-8").splitlines()) == 3
 
 
+def test_reschedule_rule_i_monthly_cap_rollover_with_custom_now():
+    """Rule 5i: Verify monthly cap resets when custom store.now advances into the next IST calendar month."""
+    from app.store import parse_iso_datetime_ist
+
+    # Use S016 (ST001, 2027-01-05T17:30+05:30) so >12h notice holds across Dec 2026 and Jan 2027
+    for dt in (
+        "2027-01-06T17:00:00+05:30",
+        "2027-01-07T17:00:00+05:30",
+        "2027-01-08T17:00:00+05:30",
+    ):
+        assert call_tool("reschedule_session", "ST001", "teen", {"session_id": "S016", "new_datetime": dt}).status_code == 200
+
+    # 4th reschedule in Dec 2026 is refused
+    assert call_tool(
+        "reschedule_session",
+        "ST001",
+        "teen",
+        {"session_id": "S016", "new_datetime": "2027-01-09T17:00:00+05:30"},
+    ).json()["error"]["code"] == "invalid_request"
+
+    # Roll custom now forward to Jan 2027 (still >=12h before 2027-01-08T17:00) -> new month allows reschedule
+    store.now = parse_iso_datetime_ist("2027-01-04T10:00:00+05:30")
+    rollover_resp = call_tool(
+        "reschedule_session",
+        "ST001",
+        "teen",
+        {"session_id": "S016", "new_datetime": "2027-01-10T17:00:00+05:30"},
+    )
+    assert rollover_resp.status_code == 200
+    assert rollover_resp.json()["data"]["session"]["start"] == "2027-01-10T17:00:00+05:30"
+
+
+def test_reschedule_rule_i_st006_three_distinct_sessions_then_fourth_refused():
+    """Rule 5i: Move all 3 of ST006's upcoming sessions (S003, S004, S036), then refuse a 4th reschedule in Dec 2026."""
+    moves = [
+        ("S003", "2027-01-11T17:00:00+05:30"),
+        ("S004", "2027-01-12T17:00:00+05:30"),
+        ("S036", "2027-01-13T17:00:00+05:30"),
+    ]
+    for sess_id, dt in moves:
+        resp = call_tool("reschedule_session", "P004", "parent", {"session_id": sess_id, "new_datetime": dt})
+        assert resp.status_code == 200
+
+    fourth = call_tool(
+        "reschedule_session",
+        "P004",
+        "parent",
+        {"session_id": "S003", "new_datetime": "2027-01-14T17:00:00+05:30"},
+    )
+    assert fourth.status_code == 400
+    assert fourth.json()["error"]["code"] == "invalid_request"
+    assert len(DEFAULT_LOG_PATH.read_text(encoding="utf-8").splitlines()) == 3
+
+
+def test_concurrent_reschedule_respects_monthly_cap_atomically():
+    """Verify action_lock keeps concurrent reschedules atomic with cap=3 and matching log lines."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    slots = [
+        "2027-01-11T16:00:00+05:30",
+        "2027-01-12T16:00:00+05:30",
+        "2027-01-13T16:00:00+05:30",
+        "2027-01-14T16:00:00+05:30",
+        "2027-01-15T16:00:00+05:30",
+    ]
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        responses = list(
+            pool.map(
+                lambda dt: call_tool("reschedule_session", "P014", "parent", {"session_id": "S005", "new_datetime": dt}),
+                slots,
+            )
+        )
+    ok_count = sum(1 for r in responses if r.status_code == 200)
+    assert ok_count == 3
+    assert len(DEFAULT_LOG_PATH.read_text(encoding="utf-8").splitlines()) == 3
+
+
 def test_reschedule_sequence_updates_list_sessions_and_reset_restores():
     """Verify reschedule -> list_sessions reflects new sorted IST time -> actions_log written -> /reset restores all."""
     # Move S016 (Jan 5) earlier than S001 (Dec 22) to Dec 22T15:00+05:30
@@ -775,9 +1035,9 @@ def test_reschedule_sequence_updates_list_sessions_and_reset_restores():
     ]
     assert len(DEFAULT_LOG_PATH.read_text(encoding="utf-8").splitlines()) == 1
 
-    # Reset must restore S016 and remove actions_log.jsonl
+    # Reset must restore S016 and truncate actions_log.jsonl to empty
     assert client.post("/reset").status_code == 200
-    assert not DEFAULT_LOG_PATH.exists()
+    assert DEFAULT_LOG_PATH.read_text(encoding="utf-8") == ""
     up_after = call_tool("list_sessions", "ST001", "teen", {"status": "upcoming"}).json()["data"]["sessions"]
     assert [(s["session_id"], s["start"]) for s in up_after] == [
         ("S001", "2026-12-22T18:00:00+05:30"),
@@ -825,7 +1085,7 @@ def test_escalation_and_feedback_validation_caps():
     assert call_tool("escalate_to_coach", "ST001", "teen", {"reason": "r", "summary": "s" * 1001}).json()["error"]["code"] == "invalid_request"
     assert call_tool("log_feedback", "ST001", "teen", {"text": ""}).json()["error"]["code"] == "invalid_request"
     assert call_tool("log_feedback", "ST001", "teen", {"text": "x" * 2001}).json()["error"]["code"] == "invalid_request"
-    assert not DEFAULT_LOG_PATH.exists()
+    assert DEFAULT_LOG_PATH.read_text(encoding="utf-8") == ""
 
 
 def test_sequential_task_and_feedback_ids_reset():
@@ -836,3 +1096,26 @@ def test_sequential_task_and_feedback_ids_reset():
     client.post("/reset")
     assert call_tool("escalate_to_coach", "ST001", "teen", {"reason": "a", "summary": "b"}).json()["data"]["task"]["task_id"] == "T-0001"
     assert call_tool("log_feedback", "ST001", "teen", {"text": "hello"}).json()["data"]["feedback"]["feedback_id"] == "FB-0001"
+
+
+def test_refused_escalate_and_log_feedback_write_nothing_to_log():
+    """Verify refused escalate_to_coach and log_feedback calls (forbidden/not_found/needs_clarification) write zero log lines."""
+    for cid, role, sid in (("P007", "parent", "ST012"), ("C01", "coach", "ST999"), ("P004", "parent", None)):
+        args_esc = {"reason": "probe", "summary": "probe"}
+        args_fb = {"text": "probe"}
+        if sid is not None:
+            args_esc["student_id"] = sid
+            args_fb["student_id"] = sid
+        assert call_tool("escalate_to_coach", cid, role, args_esc).json()["ok"] is False
+        assert call_tool("log_feedback", cid, role, args_fb).json()["ok"] is False
+    assert DEFAULT_LOG_PATH.read_text(encoding="utf-8") == ""
+
+
+def test_store_startup_truncates_existing_action_log(tmp_path):
+    """Verify DataStore startup truncates a pre-existing action log so it stays consistent with reset in-memory counters."""
+    log_file = tmp_path / "actions_log.jsonl"
+    log_file.write_text('{"task_id": "T-0001"}\n', encoding="utf-8")
+    fresh_store = DataStore(data_dir=DEFAULT_DATA_DIR, log_path=log_file)
+    assert log_file.read_text(encoding="utf-8") == ""
+    assert fresh_store.task_counter == 0
+    assert fresh_store.feedback_counter == 0

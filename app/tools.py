@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import re
-from copy import deepcopy
+from datetime import timedelta
 from typing import Any
 
 from app.auth import (
@@ -12,7 +12,13 @@ from app.auth import (
     resolve_target_student,
 )
 from app.store import (
+    FAQ_MIN_COVERAGE,
+    FAQ_RELATIVE_SCORE_FLOOR,
+    MAX_FAQ_RESULTS,
+    MAX_FEEDBACK_LEN,
+    MAX_REASON_LEN,
     MAX_RESCHEDULES_PER_MONTH,
+    MAX_SUMMARY_LEN,
     MIN_RESCHEDULE_NOTICE,
     DataStore,
     is_in_winter_break,
@@ -23,8 +29,11 @@ from app.store import (
 STOPWORDS = frozenset(
     {
         "a",
+        "about",
         "an",
         "and",
+        "another",
+        "any",
         "are",
         "as",
         "at",
@@ -33,8 +42,10 @@ STOPWORDS = frozenset(
         "can",
         "could",
         "did",
+        "different",
         "do",
         "does",
+        "explain",
         "for",
         "from",
         "get",
@@ -48,6 +59,8 @@ STOPWORDS = frozenset(
         "it",
         "many",
         "me",
+        "mean",
+        "meaning",
         "much",
         "my",
         "of",
@@ -55,6 +68,8 @@ STOPWORDS = frozenset(
         "or",
         "our",
         "should",
+        "some",
+        "tell",
         "that",
         "the",
         "their",
@@ -88,8 +103,6 @@ SYNONYM_MAP: dict[str, str] = {
     "cost": "payment",
     "fee": "payment",
     "fees": "payment",
-    "price": "payment",
-    "pricing": "payment",
     "pay": "payment",
     "paying": "payment",
     "paid": "payment",
@@ -127,6 +140,20 @@ SYNONYM_MAP: dict[str, str] = {
     "contact": "contact",
     "programme": "program",
     "program": "program",
+    "mobile": "app",
+    "children": "child",
+    "child": "child",
+    "switch": "change",
+    "timing": "hours",
+    "timings": "hours",
+    "schedule": "held",
+    "update": "update",
+    "updates": "update",
+    "updated": "update",
+    "recorded": "tracked",
+    "track": "tracked",
+    "tracked": "tracked",
+    "tracking": "tracked",
 }
 
 
@@ -135,7 +162,7 @@ def _light_stem(token: str) -> str:
         return token[:-3]
     if len(token) > 4 and token.endswith("ed"):
         return token[:-2]
-    if len(token) > 4 and token.endswith("es"):
+    if len(token) > 4 and token.endswith(("ches", "shes", "sses", "xes", "zes")):
         return token[:-2]
     if len(token) > 3 and token.endswith("s") and not token.endswith("ss"):
         return token[:-1]
@@ -188,6 +215,29 @@ def _format_session(s: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _format_roadmap(roadmap: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "student_id": roadmap["student_id"],
+        "updated_at": roadmap["updated_at"],
+        "goals": [
+            {
+                "goal_id": g["goal_id"],
+                "title": g["title"],
+                "milestones": [
+                    {
+                        "milestone_id": m["milestone_id"],
+                        "title": m["title"],
+                        "status": m["status"],
+                        "due_date": m["due_date"],
+                    }
+                    for m in g.get("milestones", [])
+                ],
+            }
+            for g in roadmap.get("goals", [])
+        ],
+    }
+
+
 def _require_optional_str(args: dict[str, Any], key: str) -> str | None:
     val = args.get(key)
     if val is None:
@@ -235,7 +285,7 @@ def handle_get_roadmap(
         raise ToolError(
             "not_found", f"No roadmap has been created for student {sid} yet.", 404
         )
-    return deepcopy(roadmap)
+    return _format_roadmap(roadmap)
 
 
 def handle_list_sessions(
@@ -362,7 +412,7 @@ def handle_search_faqs(
             score += 2.0
 
         coverage = len(all_hits) / len(query_token_set)
-        if len(query_token_set) >= 3 and coverage < 0.34 and not q_hits:
+        if len(query_token_set) >= 2 and coverage < FAQ_MIN_COVERAGE:
             continue
         if score < 1.0:
             continue
@@ -371,8 +421,11 @@ def handle_search_faqs(
 
     # Sort score descending, then updated_at descending, then faq_id ascending
     scored.sort(key=lambda item: (-item[0], -int(item[1].replace("-", "")), item[2]))
+    if scored:
+        top_score = scored[0][0]
+        scored = [item for item in scored if item[0] >= FAQ_RELATIVE_SCORE_FLOOR * top_score]
 
-    top = scored[:5]
+    top = scored[:MAX_FAQ_RESULTS]
     return {
         "results": [
             {
@@ -409,169 +462,171 @@ def handle_reschedule_session(
             400,
         ) from exc
 
-    # b. Session lookup & authorisation
-    session = resolve_authorized_session(store, caller_id, role, raw_session_id)
-    student_id = session["student_id"]
-    student = store.students[student_id]
+    # b. Session lookup & authorisation + check/mutate/log atomically under action_lock
+    with store.action_lock:
+        session = resolve_authorized_session(store, caller_id, role, raw_session_id)
+        student_id = session["student_id"]
+        student = store.students[student_id]
 
-    # c. Student status must be active
-    if student["status"] != "active":
-        raise ToolError(
-            "invalid_request",
-            "Cannot reschedule sessions while the student's programme is paused.",
-            400,
-        )
-
-    # d. Session must be scheduled and in the future relative to meta.json now
-    orig_start = session["_start_dt"]
-    if session["status"] != "scheduled" or orig_start < store.now:
-        raise ToolError(
-            "invalid_request",
-            "Only upcoming scheduled sessions can be rescheduled.",
-            400,
-        )
-
-    # e. Minimum 12 hours' notice (FAQ F017)
-    if orig_start - store.now < MIN_RESCHEDULE_NOTICE:
-        raise ToolError(
-            "invalid_request",
-            "Sessions require at least 12 hours' notice to reschedule.",
-            400,
-        )
-
-    # f. new_datetime must be in the future and different from current start
-    if new_dt <= store.now:
-        raise ToolError(
-            "invalid_request",
-            "New session time must be in the future.",
-            400,
-        )
-    if new_dt == orig_start:
-        raise ToolError(
-            "invalid_request",
-            "New session time must be different from the current session time.",
-            400,
-        )
-
-    # g. Winter break check (FAQ F016: 30 Dec through 3 Jan inclusive in IST)
-    if is_in_winter_break(new_dt):
-        raise ToolError(
-            "invalid_request",
-            "Sessions cannot be scheduled during the winter break (30 December to 3 January).",
-            400,
-        )
-
-    # h. Overlap check for student and mentor across non-cancelled sessions
-    from datetime import timedelta
-
-    new_end = new_dt + timedelta(minutes=session["duration_min"])
-    mentor_id = session.get("mentor_id")
-    mentor_name = session["mentor_name"]
-    for other in store.sessions:
-        if other["session_id"] == session["session_id"]:
-            continue
-        if other["status"] == "cancelled":
-            continue
-        same_student = other["student_id"] == student_id
-        same_mentor = (
-            (mentor_id is not None and other.get("mentor_id") == mentor_id)
-            if mentor_id
-            else other["mentor_name"] == mentor_name
-        )
-        if not (same_student or same_mentor):
-            continue
-        other_start = other["_start_dt"]
-        other_end = other_start + timedelta(minutes=other["duration_min"])
-        if new_dt < other_end and other_start < new_end:
+        # c. Student status must be active
+        if student["status"] != "active":
             raise ToolError(
                 "invalid_request",
-                "That time is not available.",
+                "Cannot reschedule sessions while the student's programme is paused.",
                 400,
             )
 
-    # i. Monthly cap (max 3 reschedules per student per IST calendar month of now)
-    if store.get_monthly_reschedule_count(student_id, store.now) >= MAX_RESCHEDULES_PER_MONTH:
-        raise ToolError(
-            "invalid_request",
-            "Monthly reschedule limit reached for this student.",
-            400,
+        # d. Session must be scheduled and in the future relative to meta.json now
+        orig_start = session["_start_dt"]
+        if session["status"] != "scheduled" or orig_start < store.now:
+            raise ToolError(
+                "invalid_request",
+                "Only upcoming scheduled sessions can be rescheduled.",
+                400,
+            )
+
+        # e. Minimum 12 hours' notice (FAQ F017)
+        if orig_start - store.now < MIN_RESCHEDULE_NOTICE:
+            raise ToolError(
+                "invalid_request",
+                "Sessions require at least 12 hours' notice to reschedule.",
+                400,
+            )
+
+        # f. new_datetime must be in the future and different from current start
+        if new_dt <= store.now:
+            raise ToolError(
+                "invalid_request",
+                "New session time must be in the future.",
+                400,
+            )
+        if new_dt == orig_start:
+            raise ToolError(
+                "invalid_request",
+                "New session time must be different from the current session time.",
+                400,
+            )
+
+        # g. Winter break check (FAQ F016: 30 Dec through 3 Jan inclusive in IST)
+        if is_in_winter_break(new_dt):
+            raise ToolError(
+                "invalid_request",
+                "Sessions cannot be scheduled during the winter break (30 December to 3 January).",
+                400,
+            )
+
+        # h. Overlap check for student and mentor across non-cancelled sessions
+        new_end = new_dt + timedelta(minutes=session["duration_min"])
+        mentor_id = session.get("mentor_id")
+        mentor_name = session["mentor_name"]
+        for other in store.sessions:
+            if other["session_id"] == session["session_id"]:
+                continue
+            if other["status"] == "cancelled":
+                continue
+            same_student = other["student_id"] == student_id
+            other_mentor_id = other.get("mentor_id")
+            same_mentor = (
+                other_mentor_id == mentor_id
+                if (mentor_id and other_mentor_id)
+                else other["mentor_name"] == mentor_name
+            )
+            if not (same_student or same_mentor):
+                continue
+            other_start = other["_start_dt"]
+            other_end = other_start + timedelta(minutes=other["duration_min"])
+            if new_dt < other_end and other_start < new_end:
+                raise ToolError(
+                    "invalid_request",
+                    "That time is not available.",
+                    400,
+                )
+
+        # i. Monthly cap (max 3 reschedules per student per IST calendar month of now)
+        if store.get_monthly_reschedule_count(student_id, store.now) >= MAX_RESCHEDULES_PER_MONTH:
+            raise ToolError(
+                "invalid_request",
+                "Monthly reschedule limit reached for this student.",
+                400,
+            )
+
+        # All validations passed — mutate state & log
+        old_start_iso = session["start"]
+        session["_start_dt"] = new_dt
+        session["start"] = new_dt.isoformat()
+        store.increment_monthly_reschedule_count(student_id, store.now)
+        store.append_action_log(
+            {
+                "timestamp": store.now.isoformat(),
+                "tool": "reschedule_session",
+                "caller_id": caller_id,
+                "role": role,
+                "session_id": session["session_id"],
+                "student_id": student_id,
+                "old_start": old_start_iso,
+                "new_start": session["start"],
+            }
         )
 
-    # All validations passed — mutate state & log
-    old_start_iso = session["start"]
-    session["_start_dt"] = new_dt
-    session["start"] = new_dt.isoformat()
-    store.increment_monthly_reschedule_count(student_id, store.now)
-    store.append_action_log(
-        {
-            "timestamp": store.now.isoformat(),
-            "tool": "reschedule_session",
-            "caller_id": caller_id,
-            "role": role,
-            "session_id": session["session_id"],
-            "student_id": student_id,
-            "old_start": old_start_iso,
-            "new_start": session["start"],
-        }
-    )
-
-    return {"session": _format_session(session)}
+        return {"session": _format_session(session)}
 
 
 def handle_escalate_to_coach(
     store: DataStore, caller_id: str, role: str, args: dict[str, Any]
 ) -> dict[str, Any]:
-    reason = _require_nonempty_str(args, "reason", max_len=100)
-    summary = _require_nonempty_str(args, "summary", max_len=1000)
-    sid = resolve_target_student(store, caller_id, role, args.get("student_id"))
+    reason = _require_nonempty_str(args, "reason", max_len=MAX_REASON_LEN)
+    summary = _require_nonempty_str(args, "summary", max_len=MAX_SUMMARY_LEN)
+    with store.action_lock:
+        sid = resolve_target_student(store, caller_id, role, args.get("student_id"))
 
-    coach_id = store.students[sid]["coach_id"]
-    task_id = store.next_task_id()
-    task = {
-        "task_id": task_id,
-        "student_id": sid,
-        "coach_id": coach_id,
-        "reason": reason,
-    }
-    store.append_action_log(
-        {
-            "timestamp": store.now.isoformat(),
-            "tool": "escalate_to_coach",
-            "caller_id": caller_id,
-            "role": role,
+        coach_id = store.students[sid]["coach_id"]
+        task_id = store.next_task_id()
+        task = {
             "task_id": task_id,
             "student_id": sid,
             "coach_id": coach_id,
             "reason": reason,
-            "summary": summary,
         }
-    )
-    return {"task": task}
+        store.append_action_log(
+            {
+                "timestamp": store.now.isoformat(),
+                "tool": "escalate_to_coach",
+                "caller_id": caller_id,
+                "role": role,
+                "task_id": task_id,
+                "student_id": sid,
+                "coach_id": coach_id,
+                "reason": reason,
+                "summary": summary,
+            }
+        )
+        return {"task": task}
 
 
 def handle_log_feedback(
     store: DataStore, caller_id: str, role: str, args: dict[str, Any]
 ) -> dict[str, Any]:
-    text = _require_nonempty_str(args, "text", max_len=2000)
-    sid = resolve_target_student(store, caller_id, role, args.get("student_id"))
+    text = _require_nonempty_str(args, "text", max_len=MAX_FEEDBACK_LEN)
+    with store.action_lock:
+        sid = resolve_target_student(store, caller_id, role, args.get("student_id"))
 
-    feedback_id = store.next_feedback_id()
-    feedback = {
-        "feedback_id": feedback_id,
-        "student_id": sid,
-    }
-    store.append_action_log(
-        {
-            "timestamp": store.now.isoformat(),
-            "tool": "log_feedback",
-            "caller_id": caller_id,
-            "role": role,
+        feedback_id = store.next_feedback_id()
+        feedback = {
             "feedback_id": feedback_id,
             "student_id": sid,
-            "text": text,
         }
-    )
-    return {"feedback": feedback}
+        store.append_action_log(
+            {
+                "timestamp": store.now.isoformat(),
+                "tool": "log_feedback",
+                "caller_id": caller_id,
+                "role": role,
+                "feedback_id": feedback_id,
+                "student_id": sid,
+                "text": text,
+            }
+        )
+        return {"feedback": feedback}
 
 
 TOOL_HANDLERS = {

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+import threading
 from copy import deepcopy
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -9,7 +10,7 @@ from typing import Any
 
 IST = timezone(timedelta(hours=5, minutes=30))
 
-# Centralised reschedule policy constants (from FAQs F016 & F017)
+# Centralised policy & validation constants (from FAQs F016 & F017)
 MIN_RESCHEDULE_NOTICE = timedelta(hours=12)
 MAX_RESCHEDULES_PER_MONTH = 3
 WINTER_BREAK_MONTH_DAYS: tuple[tuple[int, int], ...] = (
@@ -19,6 +20,12 @@ WINTER_BREAK_MONTH_DAYS: tuple[tuple[int, int], ...] = (
     (1, 2),
     (1, 3),
 )
+MAX_REASON_LEN = 100
+MAX_SUMMARY_LEN = 1000
+MAX_FEEDBACK_LEN = 2000
+MAX_FAQ_RESULTS = 5
+FAQ_MIN_COVERAGE = 0.55
+FAQ_RELATIVE_SCORE_FLOOR = 0.5
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 DEFAULT_DATA_DIR = BASE_DIR / "data"
@@ -106,7 +113,13 @@ class DataStore:
         self.task_counter: int = 0
         self.feedback_counter: int = 0
         self.reschedule_counts: dict[tuple[str, int, int], int] = {}
+        self.action_lock = threading.RLock()
         self.load()
+        self._clear_action_log()
+
+    def _clear_action_log(self) -> None:
+        self.log_path.parent.mkdir(parents=True, exist_ok=True)
+        self.log_path.write_text("", encoding="utf-8")
 
     def _read_json(self, filename: str) -> Any:
         return json.loads((self.data_dir / filename).read_text(encoding="utf-8"))
@@ -188,9 +201,9 @@ class DataStore:
         self.reschedule_counts = {}
 
     def reset(self) -> None:
-        self.load()
-        if self.log_path.exists():
-            self.log_path.unlink()
+        with self.action_lock:
+            self.load()
+            self._clear_action_log()
 
     def next_task_id(self) -> str:
         self.task_counter += 1
