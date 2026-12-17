@@ -1,0 +1,9 @@
+.git/
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+actions_log.jsonl
+verify_service.py
+tests/
